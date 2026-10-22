@@ -1,0 +1,40 @@
+// AI call 2: reasons and actions, from the calculated table only.
+import { askAI, AIError } from "@/lib/ai";
+import { unverifiedNumbers, type Settings, type VariantMetrics } from "@/lib/metrics";
+import { ActionListSchema, type ActionItem } from "@/lib/schemas";
+import { ACTIONS_SYSTEM } from "@/prompts";
+
+export const maxDuration = 60;
+
+export type CheckedAction = ActionItem & { unverified: string[] };
+
+export async function POST(request: Request) {
+  const { table, settings } = (await request.json()) as { table: VariantMetrics[]; settings: Settings };
+  const settingsText = `Settings: floor-plan interest ${settings.interestRatePct}% a year; manufacturer lead time ${settings.leadTimeDays} days; cover after restock ${settings.coverDays} days; sales window 90 days; ageing flags at 60 and 90 days. Currency: rupees.`;
+  try {
+    const result = await askAI({
+      name: "action_list",
+      system: ACTIONS_SYSTEM,
+      user: `${settingsText}\n\nCalculated table (${table.length} variants):\n${table.map((v) => JSON.stringify(v)).join("\n")}`,
+      schema: ActionListSchema,
+      effort: "low",
+    });
+    const ids = new Set(table.map((v) => v.id));
+    const seen = new Set<string>();
+    const actions: CheckedAction[] = [];
+    for (const a of result.actions) {
+      if (!ids.has(a.variant_id) || seen.has(a.variant_id)) continue;
+      seen.add(a.variant_id);
+      actions.push({ ...a, unverified: unverifiedNumbers(a.reason, table, settings) });
+    }
+    for (const v of table) {
+      if (!seen.has(v.id)) {
+        actions.push({ variant_id: v.id, action: "hold", move: "review manually", reason: "The AI returned no recommendation for this variant.", impact_metric: "holding_cost_per_day", unverified: [] });
+      }
+    }
+    return Response.json({ actions });
+  } catch (error) {
+    if (error instanceof AIError) return Response.json({ error: error.message }, { status: error.status });
+    throw error;
+  }
+}
