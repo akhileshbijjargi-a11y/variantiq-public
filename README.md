@@ -107,11 +107,11 @@ The AI never computes a number. Every figure comes from `src/lib/metrics.ts`. Th
 You need Node.js 20 or newer and an [OpenRouter](https://openrouter.ai) API key.
 
 ```bash
-git clone https://github.com/akhileshbijjargi-a11y/variantiq.git
+git clone https://github.com/akhileshbijjargi-a11y/variantiq-public.git
 ```
 
 ```bash
-cd variantiq && npm install
+cd variantiq-public && npm install
 ```
 
 ```bash
