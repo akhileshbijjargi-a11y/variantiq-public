@@ -37,13 +37,23 @@ export async function askAI<T extends z.ZodType>(opts: {
   };
 
   // One retry covers the occasional malformed or truncated reply
+  // ...but both attempts must fit inside the 60-second server limit
+  const deadline = Date.now() + 55_000;
   let lastProblem = "";
   for (let attempt = 0; attempt < 2; attempt++) {
-    const res = await fetch(ENDPOINT, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json", "X-Title": "VariantIQ" },
-      body: JSON.stringify(body),
-    });
+    if (attempt > 0 && deadline - Date.now() < 15_000) break;
+    let res: Response;
+    try {
+      res = await fetch(ENDPOINT, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json", "X-Title": "VariantIQ" },
+        body: JSON.stringify(body),
+        // Time out ourselves so the manager gets a message, not a blank server failure
+        signal: AbortSignal.timeout(deadline - Date.now()),
+      });
+    } catch {
+      throw new AIError("The AI service didn't answer in time or couldn't be reached. Check your connection and try again.", 504);
+    }
     const data = await res.json().catch(() => null);
     if (!res.ok) {
       const message = data?.error?.message ?? `HTTP ${res.status}`;

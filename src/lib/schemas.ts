@@ -8,7 +8,6 @@ const dateFormat = z.enum(["DMY", "MDY", "YMD"]);
 
 export const ColumnMappingSchema = z.object({
   stock: z.object({
-    vehicle_id: col,
     brand: col,
     model: col,
     variant: col,
@@ -16,7 +15,6 @@ export const ColumnMappingSchema = z.object({
     transmission: col,
     inward_date: col,
     cost: col,
-    branch: col,
     status: col,
   }),
   sales: z.object({
@@ -65,6 +63,9 @@ export const ActionItemSchema = z.object({
   impact_metric: z.enum(IMPACT_METRICS).describe("Which table column best shows this action's impact"),
 });
 export type ActionItem = z.infer<typeof ActionItemSchema>;
+
+/** An action after the server's checks; `warnings` are shown next to the row, never hidden. */
+export type CheckedAction = ActionItem & { warnings: string[] };
 
 export const ActionListSchema = z.object({
   actions: z.array(ActionItemSchema).describe("Every variant exactly once, most urgent first"),

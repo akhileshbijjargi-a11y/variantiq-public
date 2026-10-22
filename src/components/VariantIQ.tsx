@@ -1,23 +1,18 @@
 "use client";
 
-import Papa from "papaparse";
 import { useMemo, useState } from "react";
-import { analyze, rawName, variantKey, type Analysis, type Row, type Settings, type VariantMetrics } from "@/lib/metrics";
-import { ACTIONS, type ActionItem, type ColumnMapping, type NameMatch } from "@/lib/schemas";
-import { PROMPT_VERSION } from "@/prompts";
+import { analyze, parseDate, rawName, variantKey, type Analysis, type Settings, type VariantMetrics } from "@/lib/metrics";
+import { fileProblem, parseCsv, type ParsedFile } from "@/lib/csv";
+import { ACTIONS, type ActionItem, type CheckedAction, type ColumnMapping, type NameMatch } from "@/lib/schemas";
 
 type Step = "upload" | "mapping" | "results";
-type ParsedFile = { name: string; headers: string[]; rows: Row[] };
-type CheckedAction = ActionItem & { unverified: string[] };
-type RowState = { status: "pending" | "approved" | "edited"; action: ActionItem["action"]; move: string; reason: string; editing: boolean; decidedAt?: string };
+type RowState = { status: "pending" | "approved" | "edited"; action: ActionItem["action"]; move: string; reason: string; editing: boolean };
 
 const rupees = (n: number) => "₹" + Math.round(n).toLocaleString("en-IN");
 const today = () => new Date().toISOString().slice(0, 10);
 
-function parseCsv(name: string, text: string): ParsedFile {
-  const result = Papa.parse<Row>(text, { header: true, skipEmptyLines: true, transformHeader: (h) => h.trim() });
-  return { name, headers: result.meta.fields ?? [], rows: result.data };
-}
+const MONTH = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const showDate = (ms: number) => { const d = new Date(ms); return `${d.getUTCDate()} ${MONTH[d.getUTCMonth()]} ${d.getUTCFullYear()}`; };
 
 async function postJson<T>(url: string, body: unknown): Promise<T> {
   const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -28,7 +23,7 @@ async function postJson<T>(url: string, body: unknown): Promise<T> {
 
 const STOCK_FIELDS: [keyof ColumnMapping["stock"], string][] = [
   ["brand", "Brand"], ["model", "Model"], ["variant", "Variant / description"], ["fuel", "Fuel"], ["transmission", "Transmission"],
-  ["inward_date", "Inward date"], ["cost", "Cost per vehicle"], ["status", "Status"], ["branch", "Branch"], ["vehicle_id", "Vehicle ID"],
+  ["inward_date", "Inward date"], ["cost", "Cost per vehicle"], ["status", "Status"],
 ];
 const SALES_FIELDS: [keyof ColumnMapping["sales"], string][] = [
   ["brand", "Brand"], ["model", "Model"], ["variant", "Variant / description"], ["fuel", "Fuel"], ["transmission", "Transmission"],
@@ -56,18 +51,37 @@ export default function VariantIQ() {
 
   async function useSample() {
     setError("");
-    const [s, l] = await Promise.all(["stock_export.csv", "sales_history.csv"].map((f) => fetch(`/sample/${f}`).then((r) => r.text())));
-    setStock(parseCsv("stock_export.csv (sample)", s));
-    setSales(parseCsv("sales_history.csv (sample)", l));
-    setSettings((x) => ({ ...x, asOf: "2026-10-22" }));
-    setCdmsCount("51");
+    try {
+      const [s, l] = await Promise.all(
+        ["stock_export.csv", "sales_history.csv"].map(async (f) => {
+          const res = await fetch(`/sample/${f}`);
+          if (!res.ok) throw new Error();
+          return res.text();
+        }),
+      );
+      setStock(parseCsv("stock_export.csv (sample)", s));
+      setSales(parseCsv("sales_history.csv (sample)", l));
+      setSettings((x) => ({ ...x, asOf: "2026-10-22" }));
+      setCdmsCount("51");
+    } catch {
+      setError("The sample files couldn't be loaded. Check your connection and try again.");
+    }
   }
 
-  async function loadFile(file: File | undefined, set: (f: ParsedFile) => void) {
+  async function loadFile(file: File | undefined, set: (f: ParsedFile | null) => void, label: string) {
     if (!file) return;
-    if (!/\.csv$/i.test(file.name)) return setError("Please upload a CSV file. In Excel, use File → Save As → CSV.");
+    set(null);
+    if (!/\.csv$/i.test(file.name)) return setError(`${label}: please upload a CSV file. In Excel, use File → Save As → CSV.`);
+    let parsed: ParsedFile;
+    try {
+      parsed = parseCsv(file.name, await file.text());
+    } catch {
+      return setError(`${label} "${file.name}" couldn't be read. Try exporting it again.`);
+    }
+    const problem = fileProblem(parsed, label);
+    if (problem) return setError(problem);
     setError("");
-    set(parseCsv(file.name, await file.text()));
+    set(parsed);
   }
 
   async function matchNames(m: ColumnMapping) {
@@ -118,6 +132,7 @@ export default function VariantIQ() {
   async function confirmMapping() {
     if (!stock || !sales || !mapping) return;
     if (!mapping.stock.inward_date || !mapping.sales.sale_date) return setError("Pick the inward date and sale date columns first.");
+    if (names.length === 0) return setError("No vehicle names were matched. Check the name columns and re-match.");
     setError("");
     const asOf = settings.asOf || today();
     setSettings({ ...settings, asOf });
@@ -126,7 +141,7 @@ export default function VariantIQ() {
     setActions(null);
     setRows({});
     setStep("results");
-    if (String(result.totals.units_in_stock) === cdmsCount.trim()) await draftActions(result, { ...settings, asOf });
+    if (blockers(result, cdmsCount).length === 0) await draftActions(result, { ...settings, asOf });
   }
 
   async function draftActions(result: Analysis, s: Settings = settings) {
@@ -144,24 +159,6 @@ export default function VariantIQ() {
   }
 
   const updateRow = (id: string, patch: Partial<RowState>) => setRows((r) => ({ ...r, [id]: { ...r[id], ...patch } }));
-
-  function downloadLog() {
-    if (!actions || !analysis) return;
-    const byId = new Map(analysis.variants.map((v) => [v.id, v]));
-    const decided = actions.filter((a) => rows[a.variant_id]?.status !== "pending");
-    const csv = Papa.unparse(
-      decided.map((a) => {
-        const r = rows[a.variant_id];
-        return {
-          decided_at: r.decidedAt, status: r.status, variant: byId.get(a.variant_id)?.label, action: r.action, move: r.move, reason: r.reason,
-          ai_action: a.action, ai_reason: a.reason, as_of: settings.asOf, prompt_version: PROMPT_VERSION,
-        };
-      }),
-    );
-    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
-    Object.assign(document.createElement("a"), { href: url, download: `variantiq-decisions-${settings.asOf}.csv` }).click();
-    URL.revokeObjectURL(url);
-  }
 
   return (
     <div className="mx-auto w-full max-w-6xl px-4 py-8 sm:px-6">
@@ -184,7 +181,7 @@ export default function VariantIQ() {
       {step === "upload" && (
         <UploadStep
           stock={stock} sales={sales} settings={settings} setSettings={setSettings} cdmsCount={cdmsCount} setCdmsCount={setCdmsCount}
-          onStock={(f) => loadFile(f, setStock)} onSales={(f) => loadFile(f, setSales)} onSample={useSample}
+          onStock={(f) => loadFile(f, setStock, "Stock export")} onSales={(f) => loadFile(f, setSales, "Sales history")} onSample={useSample}
           onNext={startMapping} busy={!!busy}
         />
       )}
@@ -201,7 +198,7 @@ export default function VariantIQ() {
         <ResultsStep
           analysis={analysis} settings={settings} cdmsCount={cdmsCount} setCdmsCount={setCdmsCount}
           actions={actions} rows={rows} updateRow={updateRow} busy={!!busy}
-          onDraft={() => draftActions(analysis)} onBack={() => setStep("mapping")} onDownload={downloadLog}
+          onDraft={() => draftActions(analysis)} onBack={() => setStep("mapping")}
         />
       )}
     </div>
@@ -300,6 +297,27 @@ function MappingStep(p: {
   const sorted = [...p.names].sort((a, b) => (a.confidence === b.confidence ? variantKey(a).localeCompare(variantKey(b)) : a.confidence === "low" ? -1 : 1));
   const edit = (raw: string, patch: Partial<NameMatch>) => p.setNames(p.names.map((n) => (n.raw === raw ? { ...n, ...patch, confidence: "high", note: "" } : n)));
 
+  // Show what the chosen column actually holds, so a wrong pick is visible before confirming
+  const preview = (part: "stock" | "sales", file: ParsedFile, field: string) => {
+    const col = (p.mapping[part] as Record<string, string | null>)[field];
+    if (!col) return null;
+    const values = file.rows.map((r) => (r[col] ?? "").trim());
+    const first = values.find(Boolean);
+    if (!first) return <span className="text-red-700">column is empty</span>;
+    if (field === "inward_date" || field === "sale_date") {
+      const format = p.mapping[`${part}_date_format`];
+      const unreadable = values.filter((v) => parseDate(v, format) === null).length;
+      const ms = parseDate(first, format);
+      return (
+        <span className={unreadable ? "text-red-700" : ""}>
+          {first} → {ms === null ? "can't read" : showDate(ms)}
+          {unreadable > 0 && ` · ${unreadable} of ${values.length} unreadable`}
+        </span>
+      );
+    }
+    return <span>e.g. {first}</span>;
+  };
+
   const columnTable = (part: "stock" | "sales", file: ParsedFile, fields: [string, string][]) => (
     <div>
       <h3 className="mb-2 text-sm font-semibold">{part === "stock" ? "Stock export" : "Sales history"} <span className="font-normal text-zinc-500">({file.name})</span></h3>
@@ -313,6 +331,7 @@ function MappingStep(p: {
                   <option value="">— none —</option>
                   {file.headers.map((h) => <option key={h} value={h}>{h}</option>)}
                 </select>
+                <div className="mt-0.5 truncate text-xs text-zinc-500">{preview(part, file, field)}</div>
               </td>
             </tr>
           ))}
@@ -415,20 +434,19 @@ const ACTION_STYLE: Record<ActionItem["action"], string> = {
 function ResultsStep(p: {
   analysis: Analysis; settings: Settings; cdmsCount: string; setCdmsCount: (s: string) => void;
   actions: CheckedAction[] | null; rows: Record<string, RowState>; updateRow: (id: string, patch: Partial<RowState>) => void;
-  busy: boolean; onDraft: () => void; onBack: () => void; onDownload: () => void;
+  busy: boolean; onDraft: () => void; onBack: () => void;
 }) {
   const { variants, totals } = p.analysis;
   const byId = useMemo(() => new Map(variants.map((v) => [v.id, v])), [variants]);
   const countOk = String(totals.units_in_stock) === p.cdmsCount.trim();
+  const blocked = blockers(p.analysis, p.cdmsCount);
   const topOrders = (p.actions ?? []).filter((a) => p.rows[a.variant_id]?.action === "order").slice(0, 3);
-  const decided = Object.values(p.rows).filter((r) => r.status !== "pending").length;
 
   return (
     <div className="space-y-4">
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid gap-3 sm:grid-cols-3">
         <Stat label="Tied up in slow variants" value={`${rupees(totals.holding_cost_per_day_slow)}/day`} tone="orange" sub={`of ${rupees(totals.holding_cost_per_day)}/day total holding cost`} />
         <Stat label="Units aged 60+ days" value={String(totals.units_aged_60_plus)} sub="when floor-plan charges rise" />
-        <Stat label="Variants flagged" value={`${variants.filter((v) => v.flag_stockout_risk).length} short · ${variants.filter((v) => v.flag_slow_mover).length} slow`} sub={`across ${variants.length} variants`} />
         <div className={`${card} ${countOk ? "" : "border-red-300 bg-red-50"}`}>
           <div className="text-xs uppercase tracking-wide text-zinc-500">Unit count check</div>
           <div className="mt-1 text-lg font-semibold">{totals.units_in_stock} counted · CDMS {p.cdmsCount || "?"}</div>
@@ -438,14 +456,13 @@ function ResultsStep(p: {
           </div>
         </div>
       </div>
-      {totals.bad_dates > 0 && <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-900">{totals.bad_dates} rows have dates that couldn&apos;t be read. Check the date order on the mapping step.</div>}
+      {totals.sales_bad_dates > 0 && <Note>{totals.sales_bad_dates} sales rows were skipped because their date couldn&apos;t be read, so sales speed may be understated. Check the date order on the mapping step.</Note>}
+      {totals.cost_missing > 0 && <Note>{totals.cost_missing} vehicles have no readable cost, so their holding cost uses the fallback of {rupees(p.settings.flatCostPerDay)}/day.</Note>}
 
-      {!countOk && (
+      {blocked.length > 0 && (
         <section className={`${card} border-red-300`}>
-          <h2 className="font-semibold text-red-800">Fix the unit count before acting</h2>
-          <p className="mt-1 text-sm text-zinc-700">
-            The export gives {totals.units_in_stock} vehicles in stock but your CDMS says {p.cdmsCount || "nothing (not entered)"}. In-transit vehicles may be missing, or sold units may still be listed, so ages and supply would be off. Re-export, or correct the CDMS figure if it was mistyped.
-          </p>
+          <h2 className="font-semibold text-red-800">Fix this before acting. The action list is blocked.</h2>
+          <ul className="mt-1 list-disc space-y-1 pl-5 text-sm text-zinc-700">{blocked.map((b) => <li key={b}>{b}</li>)}</ul>
           <div className="mt-3 flex items-end gap-3">
             <label className="text-sm">
               <span className="font-medium">CDMS units in stock</span>
@@ -456,13 +473,13 @@ function ResultsStep(p: {
         </section>
       )}
 
-      {countOk && !p.actions && !p.busy && (
+      {blocked.length === 0 && !p.actions && !p.busy && (
         <section className={card}>
-          <p className="text-sm">The counts match. <button className={primary} onClick={p.onDraft}>Draft the action list</button></p>
+          <p className="text-sm">The checks pass. <button className={primary} onClick={p.onDraft}>Draft the action list</button></p>
         </section>
       )}
 
-      {topOrders.length > 0 && (
+      {blocked.length === 0 && topOrders.length > 0 && (
         <section className={`${card} border-emerald-300 bg-emerald-50`}>
           <h2 className="mb-3 font-semibold text-emerald-900">Reorder now</h2>
           <div className="grid gap-3 md:grid-cols-3">
@@ -480,12 +497,9 @@ function ResultsStep(p: {
         </section>
       )}
 
-      {p.actions && countOk && (
+      {p.actions && blocked.length === 0 && (
         <section className={card}>
-          <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
-            <h2 className="font-semibold">Action list <span className="font-normal text-zinc-500">· most urgent first · nothing happens until you approve</span></h2>
-            <button className={secondary} disabled={decided === 0} onClick={p.onDownload}>Download decision log ({decided})</button>
-          </div>
+          <h2 className="mb-3 font-semibold">Action list <span className="font-normal text-zinc-500">· most urgent first · nothing happens until you approve</span></h2>
           <div className="overflow-x-auto">
             <table className="w-full min-w-[860px] text-sm">
               <thead className="text-left text-xs uppercase text-zinc-500">
@@ -523,17 +537,19 @@ function ResultsStep(p: {
                         ) : (
                           <p className="text-zinc-700">{r.reason}</p>
                         )}
-                        {a.unverified.length > 0 && r.reason === a.reason && (
-                          <div className="mt-1 text-xs text-amber-700">⚠ Not in the calculated table: {a.unverified.join(", ")}. Check before approving.</div>
+                        {a.warnings.length > 0 && (
+                          <ul className="mt-1 space-y-0.5 rounded bg-amber-50 px-2 py-1 text-xs text-amber-800">
+                            {a.warnings.map((w) => <li key={w}>⚠ {w}. Check before approving.</li>)}
+                          </ul>
                         )}
                       </td>
                       <td className="py-2 pr-2 text-xs text-zinc-700">{IMPACT_LABEL[a.impact_metric](v)}</td>
                       <td className="py-2">
                         {r.editing ? (
-                          <button className={primary} onClick={() => p.updateRow(a.variant_id, { editing: false, status: "edited", decidedAt: new Date().toISOString() })}>Save</button>
+                          <button className={primary} onClick={() => p.updateRow(a.variant_id, { editing: false, status: "edited" })}>Save</button>
                         ) : r.status === "pending" ? (
                           <div className="flex gap-2">
-                            <button className={`${btn} bg-emerald-600 px-3 text-white hover:bg-emerald-700`} onClick={() => p.updateRow(a.variant_id, { status: "approved", decidedAt: new Date().toISOString() })}>Approve</button>
+                            <button className={`${btn} bg-emerald-600 px-3 text-white hover:bg-emerald-700`} onClick={() => p.updateRow(a.variant_id, { status: "approved" })}>Approve</button>
                             <button className={`${secondary} px-3`} onClick={() => p.updateRow(a.variant_id, { editing: true })}>Edit</button>
                           </div>
                         ) : (
@@ -590,6 +606,22 @@ function ResultsStep(p: {
       </section>
     </div>
   );
+}
+
+/** Problems with the export that make the numbers untrustworthy. Any of these blocks the action list. */
+function blockers(a: Analysis, cdmsCount: string): string[] {
+  const out: string[] = [];
+  const { units_in_stock, stock_bad_dates } = a.totals;
+  if (units_in_stock === 0) out.push("The stock export has no vehicles in stock after removing sold rows. Check the file and the status column.");
+  if (!cdmsCount.trim()) out.push("Enter the CDMS unit count so the export can be checked against it.");
+  else if (String(units_in_stock) !== cdmsCount.trim())
+    out.push(`The export gives ${units_in_stock} vehicles in stock but your CDMS says ${cdmsCount.trim()}. In-transit vehicles may be missing, or sold units may still be listed, so ages and supply would be off. Re-export, or correct the CDMS figure if it was mistyped.`);
+  if (stock_bad_dates > 0) out.push(`${stock_bad_dates} vehicles have an inward date that couldn't be read, so their age is unknown. Check the date column and date order on the mapping step.`);
+  return out;
+}
+
+function Note({ children }: { children: React.ReactNode }) {
+  return <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-900">{children}</div>;
 }
 
 function Stat({ label, value, sub, tone }: { label: string; value: string; sub?: string; tone?: "orange" }) {

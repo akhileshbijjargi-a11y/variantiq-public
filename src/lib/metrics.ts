@@ -51,7 +51,9 @@ export type Analysis = {
   totals: {
     units_in_stock: number;
     rows_excluded_as_sold: number;
-    bad_dates: number;
+    stock_bad_dates: number; // stock rows whose inward date couldn't be read
+    sales_bad_dates: number; // sales rows skipped because the date couldn't be read
+    cost_missing: number; // in-stock rows priced at the flat fallback cost
     holding_cost_per_day: number;
     holding_cost_per_day_slow: number;
     units_aged_60_plus: number;
@@ -117,7 +119,9 @@ export function analyze(
   };
 
   let excluded = 0;
-  let badDates = 0;
+  let stockBadDates = 0;
+  let salesBadDates = 0;
+  let costMissing = 0;
   const sc = mapping.stock;
   for (const row of stockRows) {
     if (sc.status && SOLD_STATUS.test(row[sc.status] ?? "")) {
@@ -127,9 +131,11 @@ export function analyze(
     const g = group(rawName(row, sc));
     if (!g) continue;
     const inward = sc.inward_date ? parseDate(row[sc.inward_date], mapping.stock_date_format) : null;
-    if (inward === null) badDates++;
+    if (inward === null) stockBadDates++;
     g.ages.push(inward === null ? NaN : Math.max(0, Math.round((asOf - inward) / DAY)));
-    g.costs.push(sc.cost ? parseMoney(row[sc.cost]) : null);
+    const cost = sc.cost ? parseMoney(row[sc.cost]) : null;
+    if (cost === null) costMissing++;
+    g.costs.push(cost);
   }
 
   const lc = mapping.sales;
@@ -138,7 +144,7 @@ export function analyze(
     if (!g) continue;
     const sold = lc.sale_date ? parseDate(row[lc.sale_date], mapping.sales_date_format) : null;
     if (sold === null) {
-      badDates++;
+      salesBadDates++;
       continue;
     }
     const daysAgo = (asOf - sold) / DAY;
@@ -198,7 +204,9 @@ export function analyze(
     totals: {
       units_in_stock: variants.reduce((a, v) => a + v.units_in_stock, 0),
       rows_excluded_as_sold: excluded,
-      bad_dates: badDates,
+      stock_bad_dates: stockBadDates,
+      sales_bad_dates: salesBadDates,
+      cost_missing: costMissing,
       holding_cost_per_day: round(variants.reduce((a, v) => a + v.holding_cost_per_day, 0)),
       holding_cost_per_day_slow: round(variants.filter((v) => v.flag_slow_mover).reduce((a, v) => a + v.holding_cost_per_day, 0)),
       units_aged_60_plus: variants.reduce((a, v) => a + v.band_61_90 + v.band_90_plus, 0),
@@ -208,11 +216,15 @@ export function analyze(
 
 /**
  * Guard for the "the AI may cite only numbers from the calculated table" rule.
- * Returns numbers in `text` that don't match any value in the table or settings.
+ * Returns numbers in `text` that don't match a value in this variant's row or the settings.
  */
-export function unverifiedNumbers(text: string, table: VariantMetrics[], s: Settings): string[] {
+export function unverifiedNumbers(text: string, row: VariantMetrics, s: Settings): string[] {
   const allowed: number[] = [0, 30, 31, 60, 61, 90, 10, s.interestRatePct, s.leadTimeDays, s.coverDays, s.flatCostPerDay, SALES_WINDOW_DAYS];
-  for (const v of table) for (const val of Object.values(v)) if (typeof val === "number") allowed.push(val);
+  for (const val of Object.values(row)) if (typeof val === "number") allowed.push(val);
+  // Names like "XUV700", "1.7T" or "Z8" are not figures
+  for (const word of [row.brand, row.model, row.variant].filter(Boolean)) {
+    text = text.replace(new RegExp(word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), "");
+  }
   const out: string[] = [];
   const re = /(\d[\d,]*(?:\.\d+)?)\s*(lakh|lac|crore|cr|k)?/gi;
   for (const m of text.matchAll(re)) {
