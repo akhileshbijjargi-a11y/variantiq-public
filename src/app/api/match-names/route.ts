@@ -5,7 +5,7 @@ import { MATCH_NAMES_SYSTEM } from "@/prompts";
 
 export const maxDuration = 60;
 
-const AUTO = /\b(amt|at|dct|cvt|auto|automatic)\b/i;
+const AUTO = /\b(amt|at|dca|dct|auto|automatic)\b/i;
 const MANUAL = /\b(mt|manual)\b/i;
 
 export async function POST(request: Request) {

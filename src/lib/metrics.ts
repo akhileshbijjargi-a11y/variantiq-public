@@ -16,7 +16,8 @@ export const SALES_WINDOW_DAYS = 90;
 
 export type VariantMetrics = {
   id: string;
-  label: string;
+  label: string; // model + variant, e.g. "Nexon Creative+ PS"
+  spec: string; // e.g. "Petrol · Automatic"
   brand: string;
   model: string;
   variant: string;
@@ -28,6 +29,7 @@ export type VariantMetrics = {
   band_31_60: number;
   band_61_90: number;
   band_90_plus: number;
+  units_aged_60_plus: number;
   avg_age_days: number | null;
   oldest_age_days: number | null;
   sold_last_30: number;
@@ -167,7 +169,8 @@ export function analyze(
     const n = g.name;
     return {
       id,
-      label: [n.brand, n.model, n.variant, n.fuel !== "unknown" ? n.fuel : "", n.transmission !== "unknown" ? n.transmission : ""].filter(Boolean).join(" "),
+      label: [n.model, n.variant].filter(Boolean).join(" "),
+      spec: [n.fuel, n.transmission].filter((x) => x !== "unknown").map((x) => (x === "cng" ? "CNG" : x[0].toUpperCase() + x.slice(1))).join(" · "),
       brand: n.brand,
       model: n.model,
       variant: n.variant,
@@ -179,6 +182,7 @@ export function analyze(
       band_31_60: ages.filter((a) => a > 30 && a <= 60).length,
       band_61_90: ages.filter((a) => a > 60 && a <= 90).length,
       band_90_plus: ages.filter((a) => a > 90).length,
+      units_aged_60_plus: ages.filter((a) => a > 60).length,
       avg_age_days: ages.length ? round(ages.reduce((a, b) => a + b, 0) / ages.length) : null,
       oldest_age_days: oldest,
       sold_last_30: g.sold30,
