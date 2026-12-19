@@ -6,6 +6,7 @@ import {
   ShieldCheck, Sparkles, Tag, Timer, Truck, Upload, Wallet, type LucideIcon,
 } from "lucide-react";
 import { useMemo, useState } from "react";
+import AgentChat from "@/components/AgentChat";
 import { analyze, parseDate, rawName, variantKey, type Analysis, type Settings, type VariantMetrics } from "@/lib/metrics";
 import { fileProblem, parseCsv, type ParsedFile } from "@/lib/csv";
 import { ACTIONS, type ActionItem, type CheckedAction, type ColumnMapping, type NameMatch } from "@/lib/schemas";
@@ -215,6 +216,7 @@ export default function VariantIQ() {
             onDraft={() => draftActions(analysis)} onBack={() => setStep("mapping")}
           />
         )}
+        {step === "results" && analysis && <AgentChat analysis={analysis} settings={settings} actions={actions} />}
       </main>
 
       <footer className="border-t border-slate-200 bg-white">

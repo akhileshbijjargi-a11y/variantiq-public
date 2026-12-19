@@ -79,3 +79,25 @@ export async function askAI<T extends z.ZodType>(opts: {
   }
   throw new AIError(`${lastProblem} Please try again.`);
 }
+
+/** Free-text chat call (no JSON schema) used by the assistant. */
+export async function chatAI(opts: { system: string; messages: { role: "user" | "assistant"; content: string }[] }): Promise<string> {
+  const key = process.env.OPENROUTER_API_KEY;
+  if (!key) throw new AIError("The OpenRouter API key is missing. Set OPENROUTER_API_KEY.", 500);
+  let res: Response;
+  try {
+    res = await fetch(ENDPOINT, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json", "X-Title": "VariantIQ" },
+      body: JSON.stringify({ model: MODEL, max_tokens: 2000, reasoning: { effort: "low" }, messages: [{ role: "system", content: opts.system }, ...opts.messages] }),
+      signal: AbortSignal.timeout(50_000),
+    });
+  } catch {
+    throw new AIError("The AI service didn't answer in time. Try again.", 504);
+  }
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new AIError(res.status === 429 ? "The AI service is rate limited right now. Wait a minute and try again." : `AI service error ${res.status}: ${data?.error?.message ?? ""}`);
+  const text: string = data?.choices?.[0]?.message?.content ?? "";
+  if (!text.trim()) throw new AIError("The AI returned an empty answer. Please try again.");
+  return text.trim();
+}
